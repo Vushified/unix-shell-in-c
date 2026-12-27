@@ -1,17 +1,16 @@
-
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <ctype.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <signal.h>
 
-
-#include <fcntl.h>
-
 void on_init(int sig)
 {
+    (void)sig;
     static const char msg[] = "\nCaught SIGINT! press Ctrl+D to quit.\n";
     write(STDOUT_FILENO, msg, sizeof(msg) - 1);
 }
@@ -28,6 +27,63 @@ struct pipeline
     int count;
     int background;
 };
+
+static int is_operator(char c)
+{
+    return (c == '|' || c == '>' || c == '<' || c == '&');
+}
+
+int tokenize(const char *line, char *out, char **arr)
+{
+    int count = 0;
+    int in_word = 0;
+    const char *read_ptr = line;
+    char *write_ptr = out;
+
+    while (*read_ptr != '\0')
+    {
+        char ch = *read_ptr;
+
+        if (isspace((unsigned char)ch))
+        {
+            if (in_word)
+            {
+                *write_ptr++ = '\0';
+                in_word = 0;
+            }
+        }
+        else if (is_operator(ch))
+        {
+            if (in_word)
+            {
+                *write_ptr++ = '\0';
+                in_word = 0;
+            }
+            arr[count++] = write_ptr;
+            *write_ptr++ = ch;
+            *write_ptr++ = '\0';
+        }
+        else
+        {
+            if (!in_word)
+            {
+                arr[count++] = write_ptr;
+                in_word = 1;
+            }
+            *write_ptr++ = ch;
+        }
+
+        read_ptr++;
+    }
+
+    if (in_word)
+    {
+        *write_ptr++ = '\0';
+    }
+
+    arr[count] = NULL;
+    return count;
+}
 
 static int is_op(const char *s)
 {
@@ -90,16 +146,19 @@ int parse(char **arr, struct pipeline *p)
 
         if (arr[cr] == NULL)
             return 0;
-        cr++; 
+        cr++; // step over "|"
     }
 }
 
-int main()
+int main(void)
 {
     int buff_size = 4096;
     char buff[buff_size];
+    char out[2 * buff_size];
+    char *arr[buff_size];
     char *point = buff;
     char *last = &buff[buff_size - 1];
+    char *end;
     int c;
 
     struct sigaction sa;
@@ -107,13 +166,10 @@ int main()
     sa.sa_handler = on_init;
     sa.sa_flags = 0;
     sigemptyset(&sa.sa_mask);
-
-    char *end;
     sigaction(SIGINT, &sa, NULL);
 
     while (1)
     {
-
         while (waitpid(-1, NULL, WNOHANG) > 0)
         {
             write(1, "reaped one\n", 11);
@@ -133,128 +189,67 @@ int main()
                 clearerr(stdin);
                 continue;
             }
-            else
-            {
-                break;
-            }
+            break;
         }
 
         while (c != '\n' && point < last && c != EOF)
         {
-           
             *point = c;
             point++;
             c = getchar();
         }
-
         *point = '\0';
 
+        // reject the whole line if something other than blanks did not fit
         int no_pro = 0;
-
         while (c == ' ' || c == '\t')
-        {
             c = getchar();
-        }
-
         if (c != '\n' && c != EOF)
-        {
             no_pro = 1;
-        }
-
         while (c != '\n' && c != EOF)
-        {
             c = getchar();
-        }
-
         if (no_pro == 1)
         {
             fprintf(stderr, "line too long to be processed\n");
-
             continue;
         }
 
-        char *arr[4096];
-        int count = 0;
-        char *token = strtok(buff, " \t\n");
-
-        while (token != NULL && count < 4095)
-        {
-            
-            arr[count++] = token;
-
-            token = strtok(NULL, " \t\n");
-        }
-        arr[count] = NULL;
-
+        tokenize(buff, out, arr);
         if (arr[0] == NULL)
+            continue;
+
+        if (!strcmp(arr[0], "cd"))
         {
+            char *dir = arr[1] != NULL ? arr[1] : getenv("HOME");
+            if (dir == NULL)
+                fprintf(stderr, "home directory not set\n");
+            else if (chdir(dir) == -1)
+                perror("chdir");
             continue;
         }
 
-        if (!(strcmp(arr[0], "cd")))
+        if (!strcmp(arr[0], "exit"))
         {
             if (arr[1] == NULL)
-            {
-                char *home_dir = getenv("HOME");
-                if (home_dir == NULL)
-                {
-                    fprintf(stderr, "home directory not set\n");
-                    continue;
-                }
-                if (chdir(home_dir) == -1)
-                {
-                    perror("chdir");
-                }
-            }
-            else
-            {
-
-                if (chdir(arr[1]) == -1)
-                {
-
-                    perror("chdir");
-                }
-            }
-
-            continue;
-        }
-
-        if (!(strcmp(arr[0], "exit")))
-        {
-
-            if (arr[1] == NULL)
-            {
                 exit(0);
-            }
             long n = strtol(arr[1], &end, 10);
-            if (end == arr[1] || *end != '\0')
-            {
+            if (end == arr[1] || *end != '\0' || n > 255 || n < 0)
                 fprintf(stderr, "no such exit status: %s\n", arr[1]);
-            }
-            else if (n > 255 || n < 0)
-            {
-                fprintf(stderr, "no such exit status: %s\n", arr[1]);
-            }
             else
-            {
                 exit(n);
-            }
-
             continue;
         }
-
-        
 
         struct pipeline p;
         if (parse(arr, &p) == -1)
             continue;
 
-                int prev_read = -1;
+        int prev_read = -1;
         int i = 0;
         int last = p.count - 1;
         int id[16];
         int id_c = 0;
-        pid_t pgid = 0;       
+        pid_t pgid = 0; // one group for a background pipeline
 
         while (i <= last)
         {
@@ -283,9 +278,7 @@ int main()
                 sa.sa_handler = SIG_DFL;
                 sigaction(SIGINT, &sa, NULL);
                 if (p.background == 1)
-                {
                     setpgid(0, pgid);
-                }
 
                 if (prev_read != -1)
                 {
@@ -298,7 +291,7 @@ int main()
                 }
                 if (i != last)
                 {
-                    close(f[0]);    
+                    close(f[0]);
                     if (dup2(f[1], STDOUT_FILENO) == -1)
                     {
                         perror("dup2");
@@ -346,7 +339,7 @@ int main()
 
             if (p.background == 1)
             {
-                setpgid(ch1, pgid);  
+                setpgid(ch1, pgid); // also set here, to avoid a race
                 if (pgid == 0)
                     pgid = ch1;
             }
@@ -360,12 +353,12 @@ int main()
             if (i != last)
             {
                 close(f[1]);
-                prev_read = f[0];    
+                prev_read = f[0]; // keep open for the next child
             }
             i++;
         }
 
-        if (prev_read != -1)         
+        if (prev_read != -1) // only if we broke out early
             close(prev_read);
 
         if (p.background == 0)
@@ -391,4 +384,5 @@ int main()
             }
         }
     }
+    return 0;
 }
